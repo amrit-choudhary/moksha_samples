@@ -7,6 +7,7 @@
 #include "moksha/client/app/engine.h"
 #include "moksha/client/input/input_manager.h"
 #include "moksha/logging/logging.h"
+#include "moksha/shared/jobs/job_system.h"
 #include "moksha/shared/time/time_manager.h"
 #include "wind_tunnel/game/wind_tunnel_shapes.h"
 
@@ -80,7 +81,8 @@ void Samples::GameWindTunnel::Init(ME::Engine& inEngine) {
     if (bBenchmark) {
         detailIndex = 0;  // then every level up
         swirlIndex = 0;
-        ME::Log("Wind Tunnel benchmark: ", BENCH_STEPS, " steps of 1/60 s per grid, the obstacle on a fixed path");
+        ME::Log("Wind Tunnel benchmark: ", BENCH_STEPS, " steps of 1/60 s per grid, the obstacle on a fixed path, ",
+                GetThreadCount(), " threads");
     }
     obstacleAngle = AIRFOIL_ANGLE;
     ApplyRows();
@@ -131,7 +133,7 @@ void Samples::GameWindTunnel::Update(double deltaTime) {
         simTimeSum += std::chrono::duration<double, std::milli>(stop - start).count();
         simSteps += steps;
         // Only after a step: on a 120 Hz display every other frame has none, and recolouring every cell costs.
-        tunnelScene->Sync(sim, view, bStreamlines);
+        tunnelScene->Sync(sim, view, bStreamlines, engine->jobs);
     }
 
     infoTime += deltaTime;
@@ -356,6 +358,7 @@ void Samples::GameWindTunnel::ApplyRows() {
     const float y = sim.GetCountX() > 0 ? sim.GetObstacleY() : 0.5f * WindTunnelSim::DOMAIN_HEIGHT;
     const uint32_t rows = RowsThatFit(DETAIL_ROWS[detailIndex], aspect, SceneWindTunnel::MAX_CELLS);
     sim = WindTunnelSim();
+    sim.SetParallel(engine->jobs, &simPhases);
     sim.SetInflowSpeed(SPEEDS[speedIndex]);
     sim.SetVorticity(SWIRLS[swirlIndex]);
     if (!sim.Init(rows, aspect)) {
@@ -366,7 +369,7 @@ void Samples::GameWindTunnel::ApplyRows() {
     SelectShape(shape);
     sim.ResetFlow();
     tunnelScene->Layout(sim);
-    tunnelScene->Sync(sim, view, bStreamlines);
+    tunnelScene->Sync(sim, view, bStreamlines, engine->jobs);
     stepDebt = 0.0;
     ME::Log("Wind Tunnel: ", sim.GetCountX(), " x ", sim.GetCountY(), " cells");
     ShowInfo();
@@ -382,12 +385,15 @@ void Samples::GameWindTunnel::ShowInfo() {
     } else {
         snprintf(name, sizeof(name), "%s", SHAPE_NAMES[static_cast<size_t>(shape)]);
     }
-    char buffer[160];
-    snprintf(buffer, sizeof(buffer), "%s  |  %s%s  |  wind %.1f  |  %u x %u  |  swirl %s  |  sim %.1f ms", name,
-             VIEW_NAMES[static_cast<size_t>(view)],
-             bStreamlines ? " + lines" : "", sim.GetInflowSpeed(), sim.GetCountX(), sim.GetCountY(),
-             SWIRL_NAMES[swirlIndex], shownSimTime);
+    char buffer[192];
+    snprintf(buffer, sizeof(buffer), "%s  |  %s%s  |  wind %.1f  |  %u x %u  |  swirl %s  |  sim %.2f ms, %u threads",
+             name, VIEW_NAMES[static_cast<size_t>(view)], bStreamlines ? " + lines" : "", sim.GetInflowSpeed(),
+             sim.GetCountX(), sim.GetCountY(), SWIRL_NAMES[swirlIndex], shownSimTime, GetThreadCount());
     tunnelUI->SetInfo(buffer);
+}
+
+uint32_t Samples::GameWindTunnel::GetThreadCount() const {
+    return engine->jobs != nullptr ? engine->jobs->GetWorkerCount() + 1 : 1;
 }
 
 void Samples::GameWindTunnel::PointerToSim(float& outX, float& outY) const {

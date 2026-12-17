@@ -1,11 +1,14 @@
 /**
  * Tests for Wind Tunnel's simulation (WindTunnelSim) and obstacle outlines (WindTunnelShapes): setup, the pressure
- * solve, stability, repeatability, filling outlines into the grid, NACA codes, and the sign of lift and drag.
+ * solve, stability, repeatability (also across thread counts), filling outlines into the grid, NACA codes, and the sign
+ * of lift and drag.
  */
 
 #include <cmath>
 
+#include "moksha/shared/jobs/job_system.h"
 #include "moksha/test_framework/test_framework.h"
+#include "wind_tunnel/game/parallel_phases.h"
 #include "wind_tunnel/game/wind_tunnel_shapes.h"
 #include "wind_tunnel/game/wind_tunnel_sim.h"
 
@@ -93,6 +96,36 @@ TEST(WindTunnelSim, SameInputSameResult) {
     EXPECT(a.Checksum() == b.Checksum());
     b.Step(STEP);
     EXPECT(a.Checksum() != b.Checksum());
+}
+
+TEST(WindTunnelSim, ThreadsDontChangeTheResult) {
+    // Every phase, vorticity included, on the caller alone and on 3 workers: the same bits.
+    ME::Jobs::JobSystem jobs;
+    ME::Jobs::JobSystemSettings settings;
+    settings.workerCount = 3;
+    ASSERT(jobs.Init(settings));
+    Samples::ParallelPhases phases;
+
+    WindTunnelSim alone;
+    WindTunnelSim threaded;
+    threaded.SetParallel(&jobs, &phases);
+    WindTunnelSim* const sims[] = {&alone, &threaded};
+    for (WindTunnelSim* sim : sims) {
+        ASSERT(sim->Init(ROWS, ASPECT));
+        sim->SetOutline(Shapes::Circle(0.1f), 0.2f);
+        sim->SetVorticity(1.5f);
+    }
+    for (int step = 0; step < 60; ++step) {
+        const float t = static_cast<float>(step) * STEP;
+        for (WindTunnelSim* sim : sims) {
+            sim->SetObstacle(0.5f + 0.2f * std::sin(t * 3.0f), 0.5f + 0.2f * std::sin(t * 4.0f), t, 1.0f, -0.5f);
+            sim->Step(STEP);
+        }
+    }
+    EXPECT(alone.Checksum() == threaded.Checksum());
+    EXPECT(alone.GetLift() == threaded.GetLift());
+    EXPECT(alone.GetDrag() == threaded.GetDrag());
+    jobs.End();
 }
 
 TEST(WindTunnelSim, SmokeFlowsDownstream) {

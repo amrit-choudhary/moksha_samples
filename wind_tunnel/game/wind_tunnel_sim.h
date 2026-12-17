@@ -14,12 +14,21 @@
  * counter-clockwise) and filled into the grid each step by scanlines: a cell is solid when its centre is inside. Its
  * cells carry its velocity, which is what stirs the wake when it is dragged. After each step the pressure on its faces
  * gives the force on it, as lift and drag coefficients against its reference length.
+ *
+ * A step is a sequence of phases over bands of columns (ParallelPhases), run on the job system's workers when
+ * SetParallel gives them. Every phase's result is the same whatever runs which band, so the threads don't change it.
  */
 
 #pragma once
 
 #include <cstdint>
 #include <vector>
+
+#include "wind_tunnel/game/parallel_phases.h"
+
+namespace ME::Jobs {
+class JobSystem;
+}
 
 namespace Samples {
 
@@ -46,6 +55,13 @@ class WindTunnelSim {
 
     // Still air everywhere, inflow at the left, obstacle where it was.
     void ResetFlow();
+
+    // Runs steps on jobs' workers and the caller, through phases (both owned by the caller and outliving the sim's use
+    // of them); a null either runs on the caller alone. Assigning a new sim clears this: set it again.
+    void SetParallel(ME::Jobs::JobSystem* newJobs, ParallelPhases* newPhases) {
+        jobs = newJobs;
+        phases = newPhases;
+    }
 
     // Advances by dt seconds.
     void Step(float dt);
@@ -132,16 +148,29 @@ class WindTunnelSim {
 
    private:
     enum class Field : uint8_t { U, V, Cell };
+    enum class Pass : uint8_t { Step, Project };
 
-    void ApplyVorticity();
-    void SolveIncompressibility(float dt);
-    void Extrapolate();
-    void AdvectVelocity(float dt);
-    void AdvectSmoke(float dt);
+    // Runs RunPhases for pass on the workers (or the caller alone).
+    void RunPass(Pass newPass, float dt);
+    void RunPhases(ParallelPhases::Participant& self);
+
+    // Per band of columns [i0, i1); each writes only its own columns' cells and faces.
+    void ResetSolids(uint32_t i0, uint32_t i1);
+    void ComputeCurl(uint32_t i0, uint32_t i1);
+    void ComputeVorticityPush(uint32_t i0, uint32_t i1);
+    void ApplyVorticityPush(uint32_t i0, uint32_t i1);
+    void PrepareProjection(uint32_t i0, uint32_t i1);
+    void Relax(uint32_t colour, uint32_t i0, uint32_t i1);
+    void ScaleAndExtrapolate(float dt, uint32_t i0, uint32_t i1);
+    void MeasureColumns(uint32_t i0, uint32_t i1);
+    void AdvectVelocity(float dt, uint32_t i0, uint32_t i1);
+    void AdvectSmoke(float dt, uint32_t i0, uint32_t i1);
+    void SumForce();
+
     void FeedInflow();
     void MarkObstacle();
+    void FillOutline();
     void FillCell(uint32_t i, uint32_t j);
-    void MeasureForce();
     float Sample(float x, float y, const std::vector<float>& field, Field kind) const;
     float AverageU(uint32_t i, uint32_t j) const;
     float AverageV(uint32_t i, uint32_t j) const;
@@ -150,13 +179,15 @@ class WindTunnelSim {
     uint32_t numY = 0;
     float h = 0.0f;
 
-    std::vector<float> u, v, newU, newV;
+    std::vector<float> u, v;
+    std::vector<float> newU, newV;  // advection's output; before it, the vorticity push per cell
     std::vector<float> p;     // pressure, for drawing and forces
     std::vector<float> s;     // 1 fluid, 0 solid
     std::vector<float> m;     // smoke, 0 clear to 1 dense
     std::vector<float> newM;
     std::vector<float> curl;   // vorticity confinement scratch
     std::vector<float> relax;  // pressure solve: overrelaxation over open faces, per cell
+    std::vector<float> columnForce;  // per column: the x then y pressure force on the obstacle's faces in it
 
     Outline outline;
     float referenceLength = 0.25f;
@@ -173,6 +204,11 @@ class WindTunnelSim {
     float obstacleVY = 0.0f;
     float lift = 0.0f;
     float drag = 0.0f;
+
+    ME::Jobs::JobSystem* jobs = nullptr;
+    ParallelPhases* phases = nullptr;
+    Pass pass = Pass::Step;
+    float passDt = 0.0f;
 };
 
 }  // namespace Samples

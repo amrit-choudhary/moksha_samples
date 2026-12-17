@@ -1,8 +1,11 @@
 /**
  * Wind tunnel game: an interactive 2D fluid demo after Ten Minute Physics #17. Air blows in from the left with smoke
- * streaks; drag the obstacle (circle, square, plate, NACA airfoil, aircraft or car) with the mouse or a finger and watch
- * the wake follow. Up/Down (or Q/E) turn it; N steps through NACA codes. Lift and drag coefficients are shown, smoothed.
- * The view shows pressure under the smoke, smoke alone, pressure, or speed; streamlines can be drawn on top. The simulation runs fixed steps of 1/60 s (at most two a frame). No physics, audio or network.
+ * streaks; drag the obstacle (circle, square, plate, NACA airfoil, aircraft or car) with the mouse or a finger and
+ * watch the wake follow. Up/Down (or Q/E) turn it; N steps through NACA codes. Lift and drag coefficients are shown,
+ * smoothed. The view shows pressure under the smoke, smoke alone, pressure, or speed; streamlines can be drawn on top.
+ * The simulation runs fixed steps of 1/60 s (at most two a frame), spread with the colouring over the job system's
+ * frame workers ([jobs] workers in settings.ini; --workers=0 runs it on the main thread alone). No physics, audio or
+ * network.
  * Headless, it drags the obstacle along a fixed path for BENCH_STEPS steps at each grid size, logging the time per step
  * and a checksum, then quits.
  */
@@ -47,6 +50,9 @@ class GameWindTunnel : public ME::Game {
     void ApplyRows();
     void ShowInfo();
 
+    // The main thread plus the job system's frame workers.
+    uint32_t GetThreadCount() const;
+
     // The mouse in the simulation's domain units.
     void PointerToSim(float& outX, float& outY) const;
 
@@ -63,6 +69,7 @@ class GameWindTunnel : public ME::Game {
     SceneWindTunnel* tunnelScene = nullptr;
     SceneUIWindTunnel* tunnelUI = nullptr;
     WindTunnelSim sim;
+    ParallelPhases simPhases;  // the sim's threads; the scene has its own
 
     float aspect = 16.0f / 9.0f;
     size_t detailIndex = 2;  // into DETAIL_ROWS

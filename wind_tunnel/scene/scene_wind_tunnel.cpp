@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "moksha/client/utils/json_utils.h"
+#include "moksha/shared/jobs/parallel_for.h"
 #include "wind_tunnel/game/wind_tunnel_sim.h"
 
 static constexpr const char* CELL_TEXTURE = "textures/wind_cell.dds";
@@ -142,30 +143,87 @@ void Samples::SceneWindTunnel::Layout(const WindTunnelSim& sim) {
     bRangeValid = false;
 }
 
-void Samples::SceneWindTunnel::Sync(const WindTunnelSim& sim, View view, bool bStreamlines) {
-    const uint32_t nx = sim.GetCountX();
-    const uint32_t ny = sim.GetCountY();
-    const uint32_t cells = std::min(nx * ny, MAX_CELLS);
+void Samples::SceneWindTunnel::Sync(const WindTunnelSim& sim, View view, bool bStreamlines, ME::Jobs::JobSystem* jobs) {
+    syncSim = &sim;
+    syncView = view;
+    bSyncStreamlines = bStreamlines;
 
-    // This frame's ranges, over the fluid away from the inlet (its pressure spikes when the inflow changes). The free
-    // stream's pressure is taken as the mean.
-    float pLow = 0.0f;
-    float pHigh = 0.0f;
-    float sHigh = 0.0f;
-    double pSum = 0.0;
-    uint32_t fluidCells = 0;
-    for (uint32_t i = 2; i < nx; ++i) {
+    // Seeds every STREAM_SPACING, as many as have all their segments' slots.
+    seedColumns = 0;
+    while ((static_cast<float>(seedColumns) + 0.5f) * STREAM_SPACING < sim.GetWidth()) {
+        ++seedColumns;
+    }
+    uint32_t seedRows = 0;
+    while ((static_cast<float>(seedRows) + 0.5f) * STREAM_SPACING < WindTunnelSim::DOMAIN_HEIGHT) {
+        ++seedRows;
+    }
+    seedCount = bStreamlines ? std::min(seedColumns * seedRows, MAX_SEGMENTS / STREAM_STEPS) : 0;
+
+    phases.Run<SceneWindTunnel, &SceneWindTunnel::SyncPhases>(jobs, this);
+
+    instancedSpriteDrawCount1 = seedCount * STREAM_STEPS;
+    syncSim = nullptr;
+}
+
+void Samples::SceneWindTunnel::SyncPhases(ParallelPhases::Participant& self) {
+    const WindTunnelSim& sim = *syncSim;
+    const uint32_t bands = std::min(self.GetCount(), ParallelPhases::MAX_TILES);
+    const uint32_t nx = sim.GetCountX();
+
+    self.Phase(bands, [&](uint32_t band, uint32_t bandCount) {
+        uint32_t i0 = 0;
+        uint32_t i1 = 0;
+        ME::Jobs::GetChunkRange(nx, bandCount, band, i0, i1);
+        MeasureBand(band, i0, i1);
+    });
+    self.Phase(1, [&](uint32_t, uint32_t) { EaseRanges(bands); });
+    self.Phase(bands, [&](uint32_t band, uint32_t bandCount) {
+        uint32_t i0 = 0;
+        uint32_t i1 = 0;
+        ME::Jobs::GetChunkRange(nx, bandCount, band, i0, i1);
+        ColourColumns(i0, i1);
+        if (seedCount > 0) {
+            ME::Jobs::GetChunkRange(seedCount, bandCount, band, i0, i1);
+            TraceSeeds(i0, i1);
+        }
+    });
+}
+
+void Samples::SceneWindTunnel::MeasureBand(uint32_t band, uint32_t i0, uint32_t i1) {
+    // Over the fluid away from the inlet (its pressure spikes when the inflow changes).
+    const WindTunnelSim& sim = *syncSim;
+    const uint32_t ny = sim.GetCountY();
+    BandRange range;
+    for (uint32_t i = std::max(i0, 2u); i < i1; ++i) {
         for (uint32_t j = 1; j + 1 < ny; ++j) {
             if (sim.IsSolid(i, j)) {
                 continue;
             }
             const float p = sim.GetPressure(i, j);
-            pLow = std::min(pLow, p);
-            pHigh = std::max(pHigh, p);
-            pSum += p;
-            ++fluidCells;
-            sHigh = std::max(sHigh, sim.GetSpeed(i, j));
+            range.pressureLow = std::min(range.pressureLow, p);
+            range.pressureHigh = std::max(range.pressureHigh, p);
+            range.pressureSum += p;
+            ++range.fluidCells;
+            range.speedHigh = std::max(range.speedHigh, sim.GetSpeed(i, j));
         }
+    }
+    bandRanges[band] = range;
+}
+
+void Samples::SceneWindTunnel::EaseRanges(uint32_t bandCount) {
+    // The free stream's pressure is taken as the mean.
+    float pLow = 0.0f;
+    float pHigh = 0.0f;
+    float sHigh = 0.0f;
+    double pSum = 0.0;
+    uint32_t fluidCells = 0;
+    for (uint32_t band = 0; band < bandCount; ++band) {
+        const BandRange& range = bandRanges[band];
+        pLow = std::min(pLow, range.pressureLow);
+        pHigh = std::max(pHigh, range.pressureHigh);
+        sHigh = std::max(sHigh, range.speedHigh);
+        pSum += range.pressureSum;
+        fluidCells += range.fluidCells;
     }
     const float pMean = fluidCells > 0 ? static_cast<float>(pSum / fluidCells) : 0.0f;
     const float pDeviation = std::max(pHigh - pMean, pMean - pLow);
@@ -179,10 +237,17 @@ void Samples::SceneWindTunnel::Sync(const WindTunnelSim& sim, View view, bool bS
         pressureDeviation = Ease(pressureDeviation, pDeviation);
         speedHigh = Ease(speedHigh, sHigh);
     }
-    const float toDeviation = pressureDeviation > 1e-6f ? 1.0f / (PRESSURE_SATURATION * pressureDeviation) : 0.0f;
-    const float toSpeed = speedHigh > 1e-6f ? 1.0f / speedHigh : 0.0f;
+    toDeviation = pressureDeviation > 1e-6f ? 1.0f / (PRESSURE_SATURATION * pressureDeviation) : 0.0f;
+    toSpeed = speedHigh > 1e-6f ? 1.0f / speedHigh : 0.0f;
+}
 
-    for (uint32_t c = 0; c < cells; ++c) {
+void Samples::SceneWindTunnel::ColourColumns(uint32_t i0, uint32_t i1) {
+    const WindTunnelSim& sim = *syncSim;
+    const uint32_t ny = sim.GetCountY();
+    const uint32_t cells = std::min(sim.GetCountX() * ny, MAX_CELLS);
+    const uint32_t end = std::min(i1 * ny, cells);
+
+    for (uint32_t c = i0 * ny; c < end; ++c) {
         const uint32_t i = c / ny;
         const uint32_t j = c % ny;
         ME::Color color;
@@ -197,7 +262,7 @@ void Samples::SceneWindTunnel::Sync(const WindTunnelSim& sim, View view, bool bS
             }
         } else {
             const float smoke = std::clamp(sim.GetSmoke(i, j), 0.0f, 1.0f);
-            switch (view) {
+            switch (syncView) {
                 case View::PressureSmoke: {
                     // Smoke tinted by pressure; clear air dark, with a faint tint.
                     const float deviation = (sim.GetPressure(i, j) - pressureMid) * toDeviation;
@@ -224,12 +289,6 @@ void Samples::SceneWindTunnel::Sync(const WindTunnelSim& sim, View view, bool bS
         renderer.color = color;
         renderer.bDirty = true;
     }
-
-    if (bStreamlines) {
-        TraceStreamlines(sim);
-    } else {
-        instancedSpriteDrawCount1 = 0;
-    }
 }
 
 float Samples::SceneWindTunnel::ToSimX(const WindTunnelSim& sim, float viewX) const {
@@ -240,7 +299,8 @@ float Samples::SceneWindTunnel::ToSimY(float viewY) const {
     return viewY + VIEW_HALF_HEIGHT;
 }
 
-void Samples::SceneWindTunnel::TraceStreamlines(const WindTunnelSim& sim) {
+void Samples::SceneWindTunnel::TraceSeeds(uint32_t first, uint32_t last) {
+    const WindTunnelSim& sim = *syncSim;
     const float width = sim.GetWidth();
     const float h = sim.GetCellSize();
     const float left = -0.5f * width;
@@ -256,40 +316,44 @@ void Samples::SceneWindTunnel::TraceStreamlines(const WindTunnelSim& sim) {
         return i >= nx || j >= ny || sim.IsSolid(i, j);
     };
 
-    uint32_t count = 0;
-    for (float sy = 0.5f * STREAM_SPACING; sy < WindTunnelSim::DOMAIN_HEIGHT; sy += STREAM_SPACING) {
-        for (float sx = 0.5f * STREAM_SPACING; sx < width; sx += STREAM_SPACING) {
-            float x = sx;
-            float y = sy;
-            for (uint32_t step = 0; step < STREAM_STEPS && count < MAX_SEGMENTS; ++step) {
-                if (solidAt(x, y)) {
-                    break;
-                }
-                const float vx = sim.SampleU(x, y);
-                const float vy = sim.SampleV(x, y);
-                const float dx = vx * STREAM_STEP_TIME;
-                const float dy = vy * STREAM_STEP_TIME;
-                const float length = std::sqrt(dx * dx + dy * dy);
-                if (length < 0.1f * STREAM_THICKNESS) {
-                    break;
-                }
+    for (uint32_t seed = first; seed < last; ++seed) {
+        float x = (static_cast<float>(seed % seedColumns) + 0.5f) * STREAM_SPACING;
+        float y = (static_cast<float>(seed / seedColumns) + 0.5f) * STREAM_SPACING;
+        uint32_t step = 0;
+        for (; step < STREAM_STEPS; ++step) {
+            if (solidAt(x, y)) {
+                break;
+            }
+            const float vx = sim.SampleU(x, y);
+            const float vy = sim.SampleV(x, y);
+            const float dx = vx * STREAM_STEP_TIME;
+            const float dy = vy * STREAM_STEP_TIME;
+            const float length = std::sqrt(dx * dx + dy * dy);
+            if (length < 0.1f * STREAM_THICKNESS) {
+                break;
+            }
 
-                ME::Transform& transform = instancedSpriteTransforms1[count];
-                transform.SetPosition(left + x + 0.5f * dx, bottom + y + 0.5f * dy, STREAM_Z);
-                transform.SetScale(length + STREAM_THICKNESS, STREAM_THICKNESS);
-                transform.SetRotation(0.0f, 0.0f, std::atan2(dy, dx));
+            const uint32_t slot = seed * STREAM_STEPS + step;
+            ME::Transform& transform = instancedSpriteTransforms1[slot];
+            transform.SetPosition(left + x + 0.5f * dx, bottom + y + 0.5f * dy, STREAM_Z);
+            transform.SetScale(length + STREAM_THICKNESS, STREAM_THICKNESS);
+            transform.SetRotation(0.0f, 0.0f, std::atan2(dy, dx));
 
-                // Brightest at the seed, fading downstream.
-                const float fade = 1.0f - static_cast<float>(step) / static_cast<float>(STREAM_STEPS);
-                ME::SpriteRenderer& renderer = instancedSpriteRenderers1[count];
-                renderer.color = ME::Color(1.0f, 1.0f, 1.0f, STREAM_ALPHA * fade);
-                renderer.bDirty = true;
-                ++count;
+            // Brightest at the seed, fading downstream.
+            const float fade = 1.0f - static_cast<float>(step) / static_cast<float>(STREAM_STEPS);
+            ME::SpriteRenderer& renderer = instancedSpriteRenderers1[slot];
+            renderer.color = ME::Color(1.0f, 1.0f, 1.0f, STREAM_ALPHA * fade);
+            renderer.bDirty = true;
 
-                x += dx;
-                y += dy;
+            x += dx;
+            y += dy;
+        }
+        // The rest of the seed's slots draw nothing.
+        for (; step < STREAM_STEPS; ++step) {
+            ME::Transform& transform = instancedSpriteTransforms1[seed * STREAM_STEPS + step];
+            if (transform.GetScale().x != 0.0f) {
+                transform.SetScale(0.0f, 0.0f);
             }
         }
     }
-    instancedSpriteDrawCount1 = count;
 }

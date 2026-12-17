@@ -157,6 +157,14 @@ at 199×112), about 0.8 of a core; the pressure solve was 14 of 15 ms before red
 (53 ms at 320×180), so play in Release.
 `Sample_WindTunnel_Headless` drags the obstacle on a fixed path, 300 steps per grid, and logs ms per step and a checksum
 (Debug and Release match: `5170D212`, `C8DEDEA1`, `9419A24B` at 421×237). Not yet run on the web, Metal or a phone.
+Threads (2026-12-17): the step and `SceneWindTunnel::Sync` run on the engine's job system through
+`game/parallel_phases.*`: the frame workers are woken once per step and spin between phases (about 86 per step: 80
+red-black sweeps), each thread on its own band of columns, since a `ParallelFor` per sweep would cost more in wake-ups
+than the sweep. Any thread can take any band, so 0 workers or a busy pool can't deadlock it. Every phase is order
+independent, so checksums are the same at any thread count (`ThreadsDontChangeTheResult`). `settings.ini` sets
+`[jobs] workers=auto` so the headless benchmark uses threads too; `--workers=0` gives the one-thread figures. Needs an
+engine pin with the job system (after `d3ca148`); until the pin is bumped, build with `live`. Threaded timings not yet
+recorded.
 
 ## Colony (multithreading test bed)
 `Sample_Colony`: landscape (1280×720) ant colony, built to measure the engine's coming multithreading before and after
